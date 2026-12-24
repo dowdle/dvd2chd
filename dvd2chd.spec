@@ -1,5 +1,5 @@
 Name:           dvd2chd
-Version:        1.3.1
+Version:        1.4.0
 Release:        1%{?dist}
 Summary:        Convert DVDs, Nuon games and audio CDs to CHD images
 

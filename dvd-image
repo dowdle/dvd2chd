@@ -5,6 +5,7 @@
 dvd-image copy SOURCE DEST SIZE ERRORS   sector-for-sector copy, decrypting VOBs
 dvd-image check IMAGE                    look for scrambled video sectors
 dvd-image type DEVICE                    print audio, mixed, xa, data or none
+dvd-image ripcd DEVICE DIR MODE          read an audio CD (MODE: careful or fast)
 dvd-image toc2cue TOC CUE                convert an audio CD's cdrdao TOC
 
 Exit status: 0 = clean, 1 = failed, 3 = scrambled video, 4 = no DVD video
@@ -14,7 +15,9 @@ import ctypes
 import fcntl
 import os
 import re
+import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -88,6 +91,33 @@ class VideoCheck:
         good = self.with_code >= self.packs * 0.03
         self.packs = self.with_code = 0
         return good
+
+
+class Progress:
+    """Show progress in place on a terminal, or as lines in a pipe or log."""
+    def __init__(self, unit, total):
+        self.unit, self.total = unit, total         # unit: bytes per position
+        self.began = self.shown = time.monotonic()
+        self.tty = sys.stdout.isatty()
+        self.step = 0
+
+    def update(self, pos):
+        now = time.monotonic()
+        pos = min(pos, self.total)
+        step = pos * 20 // self.total
+        if not (now - self.shown >= 1 if self.tty else step > self.step):
+            return
+        self.shown, self.step = now, step
+        speed = pos / max(now - self.began, 0.001)
+        left = f"{round((self.total - pos) / speed)}" if speed else ""
+        left = f"{int(left) // 60}:{int(left) % 60:02} left" if left else ""
+        print(f"{chr(13) if self.tty else ''}    Copied {pos / self.total:6.1%}"
+              f"  {speed * self.unit / 1e6:.1f} MB/s  {left}  ",
+              end="" if self.tty else "\n", flush=True)
+
+    def finish(self):
+        if self.tty:
+            print("\r    Copied 100.0%" + " " * 30)
 
 
 class CssLog:
@@ -298,9 +328,7 @@ def copy(source, dest, size, errors):
         plan.append((pos, total, None))
 
     skipped = 0
-    began = shown = time.monotonic()
-    tty = sys.stdout.isatty()
-    step = 0
+    progress = Progress(SECTOR, total)
     with open(dest, "wb") as out:
         for start, end, key in plan:
             # Without a key, libdvdcss would turn scrambled video into garbage
@@ -333,19 +361,8 @@ def copy(source, dest, size, errors):
                              " a wrong key" + hint)
                 out.write(data)
                 pos += len(data) // SECTOR
-                now = time.monotonic()
-                # Update in place on a terminal; print lines into a pipe or log.
-                if (now - shown >= 1 if tty else pos * 20 // total > step):
-                    shown = now
-                    step = pos * 20 // total
-                    speed = pos / max(now - began, 0.001)
-                    left = round((total - pos) / speed)
-                    print(f"{chr(13) if tty else ''}    Copied {pos / total:6.1%}"
-                          f"  {speed * SECTOR / 1e6:.1f} MB/s"
-                          f"  {left // 60}:{left % 60:02} left  ",
-                          end="" if tty else "\n", flush=True)
-    if tty:
-        print("\r    Copied 100.0%" + " " * 30)
+                progress.update(pos)
+    progress.finish()
     if skipped:
         warn(f"{skipped} unreadable sectors were replaced with zeros")
     return 0
@@ -368,6 +385,69 @@ def disc_type(path):
     # CDROM_DISC_STATUS values
     print({100: "audio", 105: "mixed", 103: "xa", 104: "xa",
            101: "data", 102: "data"}.get(kind, "none"))
+    return 0
+
+
+def rip_cd(device, directory, mode):
+    """Run cdrdao, which prints no progress itself, and report on it."""
+    command = ["cdrdao", "read-cd", "--device", device,
+               "--datafile", "image.bin"]
+    if mode == "fast":
+        # Overlapping reads against jitter, but no repeated verification
+        command += ["--paranoia-mode", "1"]
+    command.append("image.toc")
+    child = subprocess.Popen(command, cwd=directory, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, errors="replace")
+
+    def stop(*_):
+        child.terminate()
+        sys.exit(143)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    image = os.path.join(directory, "image.bin")
+    lines = []
+    total = [0]                                     # CD frames to copy
+
+    def listen():
+        for line in child.stdout:
+            line = line.rstrip()
+            lines.append(line)
+            if m := re.match(r"Analyzing track (\d+)", line):
+                print(f"    Looking for gaps: track {int(m[1])}", flush=True)
+            elif m := re.match(r"Copying .*length ([\d:]+) to ", line):
+                total[0] += frames(m[1])
+                print(f"    Copying {total[0] // 4500}:{total[0] // 75 % 60:02}"
+                      " of audio", flush=True)
+            elif re.match(r"(WARNING|ERROR)", line):
+                print(f"\n    cdrdao: {line}", flush=True)
+
+    listener = threading.Thread(target=listen, daemon=True)
+    listener.start()
+    progress = None
+    try:
+        while child.poll() is None:
+            time.sleep(0.5)
+            if total[0]:
+                if progress is None or progress.total != total[0]:
+                    progress = Progress(2352, total[0])
+                try:
+                    progress.update(os.path.getsize(image) // 2352)
+                except FileNotFoundError:
+                    pass
+    except KeyboardInterrupt:
+        child.terminate()
+        child.wait()
+        raise
+    listener.join(5)
+    if child.returncode:
+        print("\n    Last messages from cdrdao:")
+        for line in lines[-15:]:
+            print(f"      {line}")
+        return 1
+    if progress:
+        progress.finish()
     return 0
 
 
@@ -442,6 +522,8 @@ def main():
             return check(args[1])
         if len(args) == 2 and args[0] == "type":
             return disc_type(args[1])
+        if len(args) == 4 and args[0] == "ripcd":
+            return rip_cd(*args[1:])
         if len(args) == 3 and args[0] == "toc2cue":
             return toc2cue(args[1], args[2])
         if len(args) == 5 and args[0] == "copy":

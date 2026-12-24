@@ -16,14 +16,17 @@ CD-type CHDs. The disc type is detected automatically.
 
 This is beta software. So far it has been tested with:
 
+- a commercial encrypted movie DVD in a physical drive: it was ripped and
+  converted, the decrypted ISO plays in VLC, and the CHD plays on an FPGA core
+- a real audio CD in a physical drive: the CHD plays on an FPGA core
 - a real Nuon game, from an ISO image: the CHD was byte-for-byte identical to
   one made with `chdman` alone
 - a synthetic CSS-encrypted disc image with two title keys: the decrypted copy
   was identical to the unencrypted original
 - synthetic audio CD images: the audio and track positions were preserved
 
-It has **not** yet been tested with a physical DVD drive or a commercial
-encrypted disc, or with a real audio CD. Reports are welcome, but please don't attach disc images.
+The `--fast` option has **not** yet been tested with a physical drive. Reports are
+welcome, but please don't attach disc images.
 
 ## Install on Fedora
 
@@ -67,6 +70,7 @@ dvd2chd -i album.cue -o ~/chd                # an audio CD image (.cue and .bin)
 | `-n`, `--name=NAME` | Base name of the output (default: disc label) |
 | `-k`, `--keep-iso` | Also keep the decrypted ISO image (`.cue` and `.bin` for an audio CD) |
 | `-e`, `--errors=MODE` | On DVD read errors: `abort`, `skip-block` or `skip-blocks` (default: `abort`) |
+| `-F`, `--fast` | Read audio CDs faster, with less error checking |
 | `-s`, `--hunk-size=BYTES` | CHD hunk size |
 | `-c`, `--compression=LIST` | CHD compression codecs |
 | `-f`, `--force` | Overwrite existing output files |

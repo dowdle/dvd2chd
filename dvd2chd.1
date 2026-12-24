@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-3.0-or-later
-.TH DVD2CHD 1 2026-12-24 "dvd2chd 1.3.1" "User Commands"
+.TH DVD2CHD 1 2026-12-24 "dvd2chd 1.4.0" "User Commands"
 .SH NAME
 dvd2chd \- convert a DVD movie, Nuon game or audio CD to a CHD image
 .SH SYNOPSIS
@@ -88,6 +88,13 @@ Unreadable parts are filled with zeros:
 retries and skips one sector at a time, while
 .B skip\-blocks
 skips up to 64 at once, which is faster but loses more.
+.TP
+.BR \-F ", " \-\-fast
+Read audio CDs faster.
+Reads still overlap to prevent clicks, but are not repeated to verify them, and
+scratches are not repaired.
+Use it for discs in good condition.
+It has no effect on DVDs or image files.
 .TP
 .BR \-s ", " \-\-hunk\-size =\fIBYTES\fR
 CHD hunk size, up to 1048576: a multiple of 2048 for DVDs, or of 2448 for CDs.
@@ -215,6 +222,9 @@ Clean the disc, and close any player or desktop program that is using it.
 Scratched discs can take a long time, because
 .B cdrdao
 rereads damaged parts.
+For a disc in good condition,
+.B \-\-fast
+is quicker.
 .TP
 .B Permission denied on the drive
 Log in at the machine's own desktop, or add your user to the
