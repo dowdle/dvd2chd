@@ -1,7 +1,7 @@
 .\" SPDX-License-Identifier: GPL-3.0-or-later
-.TH DVD2CHD 1 2026-12-24 "dvd2chd 1.1.0" "User Commands"
+.TH DVD2CHD 1 2026-12-24 "dvd2chd 1.3.1" "User Commands"
 .SH NAME
-dvd2chd \- convert a DVD movie or Nuon game disc to an unencrypted CHD image
+dvd2chd \- convert a DVD movie, Nuon game or audio CD to a CHD image
 .SH SYNOPSIS
 .B dvd2chd
 .RI [ OPTION ]...
@@ -17,6 +17,10 @@ and Nuon\-enhanced movies alike.
 Menus, extra content and the original disc layout are kept, and nothing is
 re\-encoded.
 .PP
+Audio CDs are read with
+.BR cdrdao (1),
+including the gaps between tracks, and become CD\-type CHD images.
+.PP
 Temporary files are removed on exit, and the CHD appears under its final name
 only after it has been verified.
 .SH OPTIONS
@@ -28,10 +32,20 @@ What to convert (default:
 can be:
 .RS
 .IP \(bu 2
-a DVD drive;
+a drive with a DVD or audio CD in it; the type is detected;
 .IP \(bu 2
 an ISO image. A decrypted image is converted exactly as it is. An encrypted
 one is copied and decrypted like a disc;
+.IP \(bu 2
+a CD image: a
+.I .cue
+file with its
+.I .bin
+file, or a
+.I .toc
+file made by
+.B cdrdao
+from an audio CD;
 .IP \(bu 2
 a directory that contains
 .IR VIDEO_TS .
@@ -45,18 +59,25 @@ directory).
 .BR \-w ", " \-\-workdir =\fIDIR\fR
 Directory for temporary files, created if needed (default: the output
 directory).
-Copying a disc needs its full size here, up to 8.5 GB.
+Copying a disc needs its full size here, up to 8.5 GB for
+a DVD or 1.9 GB for an audio CD.
 .TP
 .BR \-n ", " \-\-name =\fINAME\fR
 Base name of the output files, without an extension (default: the disc label).
 .TP
 .BR \-k ", " \-\-keep\-iso
 Also keep the decrypted ISO image, as
-.IR NAME .iso.
-No copy is made if the input was already a decrypted ISO image.
+.IR NAME .iso,
+or for an audio CD in a drive,
+.IR NAME .cue
+and
+.IR NAME .bin.
+No copy is made if the input was already a usable image.
 .TP
 .BR \-e ", " \-\-errors =\fIMODE\fR
-What to do when part of the disc cannot be read:
+What to do when part of a DVD cannot be read (audio CDs always use the error
+correction of
+.BR cdrdao (1)):
 .B abort
 (the default),
 .B skip\-block
@@ -69,7 +90,7 @@ retries and skips one sector at a time, while
 skips up to 64 at once, which is faster but loses more.
 .TP
 .BR \-s ", " \-\-hunk\-size =\fIBYTES\fR
-CHD hunk size: a multiple of 2048, up to 1048576.
+CHD hunk size, up to 1048576: a multiple of 2048 for DVDs, or of 2448 for CDs.
 The default is chosen by
 .BR chdman (1).
 .TP
@@ -80,6 +101,10 @@ for example
 .B zlib
 or
 .BR none .
+CDs use different codecs, such as
+.B cdfl
+and
+.BR cdlz .
 .TP
 .BR \-f ", " \-\-force
 Overwrite existing output files.
@@ -89,6 +114,40 @@ Show a summary of the options and exit.
 .TP
 .BR \-V ", " \-\-version
 Show the version and exit.
+.SH MEMORY USE
+The FLAC codec of
+.BR chdman (1)
+does not free its memory.
+On a DVD image it needs more than five times the size of the image, over 20 GB
+for many movies.
+By default,
+.B dvd2chd
+therefore uses FLAC for DVDs only if that fits in half of the available memory.
+Leaving it out hardly matters for movies, but can make some games larger.
+.PP
+.B chdman
+also runs with a limit of 70% of the available memory, unless FLAC is known to
+fit, so that it fails with an error instead of being killed by the system.
+If a step fails after a disc has been copied, the decrypted ISO image is kept
+in the work directory, so that the disc need not be read again.
+.PP
+Do not use a directory that is kept in memory, such as
+.I /tmp
+on Fedora, for the output or temporary files of a DVD.
+.SH ENVIRONMENT
+.TP
+.B DVDCSS_CACHE
+Directory where libdvdcss saves the keys of discs (default:
+.IR ~/.dvdcss ),
+or
+.B off
+to neither use nor save them.
+The cache is shared with other programs that use libdvdcss, such as VLC, and
+makes repeated runs faster.
+For image files it is off unless this is set.
+.TP
+.B DVDCSS_VERBOSE
+If set, also show the messages of libdvdcss.
 .SH EXIT STATUS
 .TP
 .B 0
@@ -112,6 +171,12 @@ Use a scratch disk for temporary files, and keep the ISO image:
 dvd2chd \-i /dev/sr1 \-o ~/chd \-w /scratch \-n My_Movie \-k
 .EE
 .PP
+Convert an audio CD:
+.PP
+.EX
+dvd2chd \-n My_Album \-o ~/chd
+.EE
+.PP
 Convert an existing image:
 .PP
 .EX
@@ -123,25 +188,48 @@ dvd2chd \-i movie.iso \-o ~/chd
 Check that libdvdcss is installed and that the drive's region is set to match
 the disc.
 Playing the disc in VLC for a few seconds first can help.
+.IP
+If a saved key is wrong, bypass the key cache:
+.B DVDCSS_CACHE=off dvd2chd
+.RI [ OPTION ]...
+.IP
 If it still fails, make a decrypted backup with MakeMKV (in RPM Fusion's
 nonfree repository) and pass the resulting ISO image to
 .BR \-\-input .
+.TP
+.B Getting keys takes very long
+Keys that the drive supplies take seconds.
+If the drive refuses, libdvdcss works them out from the video, which can take
+minutes for each section.
+The usual reason is that the drive's region is not set, or does not match the
+disc.
+A drive's region can only be changed about five times.
 .TP
 .B Read errors on a disc that plays normally
 Some discs contain deliberately unreadable sectors.
 Try
 .BR \-\-errors=skip\-blocks .
 .TP
+.B An audio CD cannot be read
+Clean the disc, and close any player or desktop program that is using it.
+Scratched discs can take a long time, because
+.B cdrdao
+rereads damaged parts.
+.TP
 .B Permission denied on the drive
 Log in at the machine's own desktop, or add your user to the
 .B cdrom
 group.
 .SH NOTES
+On CDs that also hold data, only a separate audio session can be converted.
+Video CDs in a drive are not supported.
+.PP
 Laws on circumventing DVD encryption vary by country.
 .SH COPYRIGHT
 License GPLv3+: GNU GPL version 3 or later.
 This is free software: you are free to change and redistribute it.
 There is NO WARRANTY, to the extent permitted by law.
 .SH SEE ALSO
+.BR cdrdao (1),
 .BR chdman (1),
 .BR genisoimage (1)

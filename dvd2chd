@@ -1,12 +1,12 @@
 #!/bin/bash
-# dvd2chd - convert a DVD movie or Nuon game disc to an unencrypted CHD image
+# dvd2chd - convert a DVD movie, Nuon game or audio CD to a CHD image
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 set -uo pipefail
 export LC_ALL=C.UTF-8
 
 PROG=dvd2chd
-VERSION=1.1.0
+VERSION=1.3.1
 
 # Use the helper next to this script when run from the source directory.
 helper=$(dirname -- "$(realpath -- "$0")")/dvd-image
@@ -24,19 +24,23 @@ force=0
 
 tmp=
 partial=
+salvage=
+meminfo=/proc/meminfo
+limit=1
 
 usage() {
     cat <<USAGE
 Usage: $PROG [OPTION]...
-Convert a DVD movie or Nuon game disc to an unencrypted CHD image.
+Convert a DVD movie, Nuon game or audio CD to an unencrypted CHD image.
 
-  -i, --input=PATH        DVD drive, ISO image, or directory containing
-                          VIDEO_TS (default: /dev/sr0)
+  -i, --input=PATH        disc drive, ISO image, CD image (.cue or .toc), or
+                          directory containing VIDEO_TS (default: /dev/sr0)
   -o, --output=DIR        directory for the finished files (default: .)
   -w, --workdir=DIR       directory for temporary files (default: output DIR)
   -n, --name=NAME         base name of the output (default: disc label)
-  -k, --keep-iso          also keep the decrypted ISO image
-  -e, --errors=MODE       on read errors: abort, skip-block or skip-blocks
+  -k, --keep-iso          also keep the decrypted ISO image, or .cue and
+                          .bin files for an audio CD
+  -e, --errors=MODE       on DVD read errors: abort, skip-block or skip-blocks
                           (default: abort)
   -s, --hunk-size=BYTES   CHD hunk size (default: chdman's default)
   -c, --compression=LIST  CHD compression codecs (default: chdman's default)
@@ -58,6 +62,15 @@ bad_usage() {
 }
 
 cleanup() {
+    # A finished rip can take a long time, so keep it if a later step fails.
+    if [[ -n $salvage && -f $salvage ]]; then
+        local keep=$workbase/$name.iso
+        [[ ! -e $keep ]] || keep=$(mktemp -u -- "$workbase/$name.XXXXXX.iso")
+        if mv -n -- "$salvage" "$keep"; then
+            warn "the finished decrypted ISO was kept: $keep"
+            warn "to continue from it, run: $PROG -i $(printf %q "$keep")"
+        fi
+    fi
     [[ -n $partial ]] && rm -f -- "$partial"
     [[ -n $tmp ]] && rm -rf -- "$tmp"
 }
@@ -67,6 +80,65 @@ trap 'exit 143' TERM HUP
 
 volume_label() {
     isoinfo -d -i "$1" 2>/dev/null | sed -n 's/^Volume id: *//p' | head -n 1
+}
+
+mem_kb() { awk -v k="$1:" '$1 == k { print $2 }' "$meminfo"; }
+human_kb() { numfmt --from-unit=1024 --to=iec "$1"; }
+
+show_memory() {
+    local total avail
+    total=$(mem_kb MemTotal) avail=$(mem_kb MemAvailable)
+    say "Memory: $(human_kb "$total") total," \
+        "$(human_kb $(( total - avail ))) in use, $(human_kb "$avail") available"
+}
+
+# Files in a tmpfs, such as /tmp on Fedora, take up memory.
+check_tmpfs() {
+    local dir=$1 need=$2
+    [[ $(stat -f -c %T -- "$dir") == tmpfs ]] || return 0
+    (( need / 1024 <= $(mem_kb MemAvailable) / 3 )) ||
+        die "$dir is kept in memory (tmpfs) and there is not enough to spare;" \
+            "use a directory on a disk for --output and --workdir"
+}
+
+# chdman's FLAC codec never frees its memory: on DVD images it takes over 5
+# bytes per byte of input. It helps with some games, so use it only if it fits.
+choose_codecs() {
+    local avail need
+    avail=$(mem_kb MemAvailable)
+    need=$(( $1 / 1024 * 11 / 2 + 262144 ))
+    if [[ -z $compression ]]; then
+        if (( need <= avail / 2 )); then
+            compression=lzma,zlib,huff,flac
+            limit=0
+        else
+            compression=lzma,zlib,huff
+            say "Not using FLAC compression: it would need about" \
+                "$(human_kb "$need") of memory"
+        fi
+    elif [[ ,$compression, == *,flac,* ]]; then
+        if (( need <= avail / 2 )); then
+            limit=0
+        else
+            warn "FLAC compression of this image needs about" \
+                "$(human_kb "$need") of memory; chdman may fail"
+        fi
+    fi
+}
+
+# Run chdman with a limit, so that it fails cleanly instead of using up the
+# memory and having the kernel kill it along with the terminal. FLAC reserves far
+# more than it uses, so there is no limit if choose_codecs found that it fits.
+run_chdman() {
+    local avail
+    avail=$(mem_kb MemAvailable)
+    (( avail >= 307200 )) ||
+        die "only $(human_kb "$avail") of memory is available; close some programs"
+    (
+        (( ! limit )) || ulimit -d $(( avail * 7 / 10 ))
+        ulimit -c 0
+        exec nice chdman "$@"
+    )
 }
 
 check_space() {
@@ -80,6 +152,24 @@ check_space() {
 copy_disc() {
     say "Copying $input"
     "$helper" copy "$input" "$tmp/image.iso" "$size" "$errors" || exit 1
+}
+
+# Read an audio CD, or prepare a cdrdao TOC, as $tmp/image.cue.
+rip_cd() {
+    command -v cdrdao >/dev/null || die "required command not found: cdrdao"
+    say "Reading audio CD in $input"
+    (cd -- "$tmp" && cdrdao read-cd --device "$input" \
+        --datafile image.bin image.toc) ||
+        die "cdrdao failed (see TROUBLESHOOTING in dvd2chd(1))"
+    "$helper" toc2cue "$tmp/image.toc" "$tmp/image.cue" || exit 1
+}
+
+show_tracks() {
+    chdman info -i "$1" | sed -n 's/^ *TRACK:\([0-9]*\) TYPE:\([^ ]*\).* FRAMES:\([0-9]*\).*/\1 \2 \3/p' |
+        while read -r number type length; do
+            printf '    Track %2d  %-10s %3d:%02d\n' "$number" "$type" \
+                $(( length / 4500 )) $(( length / 75 % 60 ))
+        done
 }
 
 build_iso() {
@@ -115,14 +205,13 @@ case $errors in
     *) bad_usage "invalid --errors mode: $errors" ;;
 esac
 if [[ -n $hunksize ]]; then
-    [[ $hunksize =~ ^[1-9][0-9]{0,6}$ ]] &&
-        (( hunksize % 2048 == 0 && hunksize <= 1048576 )) ||
-        bad_usage "--hunk-size must be a multiple of 2048, up to 1048576"
+    [[ $hunksize =~ ^[1-9][0-9]{0,6}$ ]] && (( hunksize <= 1048576 )) ||
+        bad_usage "--hunk-size must be a number up to 1048576"
 fi
 [[ $name != */* && $name != .* ]] ||
     bad_usage "--name must not contain '/' or start with '.'"
 
-for cmd in genisoimage isoinfo chdman python3; do
+for cmd in awk genisoimage isoinfo chdman python3; do
     command -v "$cmd" >/dev/null || die "required command not found: $cmd"
 done
 
@@ -135,11 +224,42 @@ if [[ -d $input ]]; then
         die "$input has no VIDEO_TS directory inside it"
 elif [[ -b $input ]]; then
     kind=device
+    case $("$helper" type "$input") in
+        audio) kind=audiocd ;;
+        mixed)
+            kind=audiocd
+            warn "this CD also has data; only audio CDs are supported, so the" \
+                "data is left out, or the disc is refused"
+            ;;
+        data)  ;;
+        xa)    die "this type of CD (such as Video CD) is not supported" ;;
+        *)     die "no readable disc in $input" ;;
+    esac
 elif [[ -f $input ]]; then
-    kind=iso
+    case ${input,,} in
+        *.cue) kind=cue ;;
+        *.toc) kind=toc ;;
+        *.bin)
+            kind=cue
+            for cue in "${input%.*}".{cue,CUE,Cue}; do
+                [[ -f $cue ]] && break
+            done
+            [[ -f $cue ]] || die "$input needs its .cue file next to it" \
+                "(if it is a DVD image, rename it to .iso)"
+            input=$cue
+            ;;
+        *)     kind=iso ;;
+    esac
 else
     die "unsupported input: $input"
 fi
+
+case $kind in
+    audiocd|cue|toc) is_cd=1 unit=2448 ;;
+    *)          is_cd=0 unit=2048 ;;
+esac
+[[ -z $hunksize ]] || (( hunksize % unit == 0 )) ||
+    bad_usage "--hunk-size must be a multiple of $unit for this input"
 
 mkdir -p -- "$outdir" || die "cannot create $outdir"
 outdir=$(realpath -- "$outdir")
@@ -150,6 +270,13 @@ workbase=$(realpath -- "$workbase")
 [[ -w $workbase ]] || die "cannot write to $workbase"
 
 case $kind in
+    audiocd)
+        label=Audio_CD
+        size=1900000000     # two copies of the longest CD
+        ;;
+    cue|toc)
+        label=
+        ;;
     dir)
         label=$(basename -- "$input")
         size=$(du -sLB1 -- "$input" | cut -f1)
@@ -166,7 +293,7 @@ case $kind in
 esac
 if [[ -z $name ]]; then
     name=$label
-    [[ $kind == iso && -z $name ]] && name=$(basename -- "${input%.*}")
+    [[ $kind =~ ^(iso|cue|toc)$ && -z $name ]] && name=$(basename -- "${input%.*}")
     name=$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '_' | sed 's/^[._]*//')
     name=${name:-DVD}
 fi
@@ -177,8 +304,13 @@ chd=$outdir/$name.chd
 iso=$outdir/$name.iso
 if (( ! force )); then
     [[ ! -e $chd ]] || die "$chd already exists (use --force to overwrite)"
-    (( ! keep_iso )) || [[ $kind == iso || ! -e $iso ]] ||
+    (( ! keep_iso )) || [[ $kind =~ ^(iso|cue|toc)$ || ! -e $iso ]] ||
         die "$iso already exists (use --force to overwrite)"
+    if (( keep_iso )) && [[ $kind == audiocd ]]; then
+        for f in "$outdir/$name".{cue,bin}; do
+            [[ ! -e $f ]] || die "$f already exists (use --force to overwrite)"
+        done
+    fi
 fi
 if (( keep_iso )) && [[ -e $iso && $iso -ef $input ]]; then
     die "the kept ISO would overwrite the input; choose another --name or --output"
@@ -187,14 +319,31 @@ fi
 tmp=$(mktemp -d -- "$workbase/.dvd2chd.XXXXXXXX") ||
     die "cannot create a temporary directory in $workbase"
 
+show_memory
 source_iso=$tmp/image.iso
 case $kind in
+    audiocd)
+        check_space "$workbase" "$size"
+        check_tmpfs "$workbase" "$size"
+        rip_cd
+        source_iso=$tmp/image.cue
+        ;;
+    toc)
+        check_space "$workbase" 950000000
+        "$helper" toc2cue "$input" "$tmp/image.cue" || exit 1
+        source_iso=$tmp/image.cue
+        ;;
+    cue)
+        source_iso=$input
+        ;;
     dir)
         check_space "$workbase" "$size"
+        check_tmpfs "$workbase" "$size"
         build_iso "$input"
         ;;
     device)
         check_space "$workbase" "$size"
+        check_tmpfs "$workbase" "$size"
         copy_disc
         ;;
     iso)
@@ -206,6 +355,7 @@ case $kind in
                 ;;
             3)
                 check_space "$workbase" "$size"
+                check_tmpfs "$workbase" "$size"
                 copy_disc
                 ;;
             4)  # No DVD-Video content, so there is nothing to decrypt.
@@ -217,7 +367,7 @@ case $kind in
         ;;
 esac
 
-if [[ $source_iso != "$input" ]]; then
+if (( ! is_cd )) && [[ $source_iso != "$input" ]]; then
     say "Checking that the image is decrypted"
     "$helper" check "$source_iso"
     case $? in
@@ -226,26 +376,41 @@ if [[ $source_iso != "$input" ]]; then
         4) say "No DVD video found (normal for a game)" ;;
         *) die "could not check the image" ;;
     esac
+    [[ $kind == dir ]] || salvage=$source_iso
 fi
 
 check_space "$outdir" "$(stat -c %s -- "$source_iso")"
+check_tmpfs "$outdir" "$(stat -c %s -- "$source_iso")"
 partial=$(mktemp -u -- "$outdir/.$name.XXXXXXXX.chd")
+(( is_cd )) || choose_codecs "$(stat -c %s -- "$source_iso")"
 args=(-i "$source_iso" -o "$partial")
 [[ -n $hunksize ]] && args+=(-hs "$hunksize")
 [[ -n $compression ]] && args+=(-c "$compression")
 say "Creating CHD"
-chdman createdvd "${args[@]}" || die "chdman createdvd failed"
+if (( is_cd )); then
+    run_chdman createcd "${args[@]}" || die "chdman createcd failed" \
+        "(cue sheets that point to WAV, FLAC or MP3 files may not work)"
+else
+    run_chdman createdvd "${args[@]}" || die "chdman createdvd failed"
+fi
 say "Verifying CHD"
-chdman verify -i "$partial" || die "CHD verification failed"
+run_chdman verify -i "$partial" || die "CHD verification failed"
+(( ! is_cd )) || show_tracks "$partial"
 
 if (( keep_iso )); then
-    if [[ $source_iso == "$input" ]]; then
-        say "Input ISO was already usable; not making another copy"
+    if [[ $kind == audiocd ]]; then
+        chdman extractcd -f -i "$partial" -o "$outdir/$name.cue" \
+            -ob "$outdir/$name.bin" >/dev/null || die "cannot write the CD image"
+        say "CD image: $outdir/$name.cue and .bin"
+    elif [[ $source_iso == "$input" || $kind == toc ]]; then
+        say "The input image was already usable; not making another copy"
     else
         mv -f -- "$source_iso" "$iso" || die "cannot write $iso"
+        salvage=
         say "ISO: $iso"
     fi
 fi
 mv -f -- "$partial" "$chd" || die "cannot write $chd"
 partial=
+salvage=
 say "CHD: $chd"

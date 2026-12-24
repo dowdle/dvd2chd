@@ -4,13 +4,20 @@
 """
 dvd-image copy SOURCE DEST SIZE ERRORS   sector-for-sector copy, decrypting VOBs
 dvd-image check IMAGE                    look for scrambled video sectors
+dvd-image type DEVICE                    print audio, mixed, xa, data or none
+dvd-image toc2cue TOC CUE                convert an audio CD's cdrdao TOC
 
 Exit status: 0 = clean, 1 = failed, 3 = scrambled video, 4 = no DVD video
 """
+import array
 import ctypes
+import fcntl
 import os
 import re
+import stat
 import sys
+import tempfile
+import threading
 import time
 
 SECTOR = 2048
@@ -83,8 +90,32 @@ class VideoCheck:
         return good
 
 
+class CssLog:
+    """Collect libdvdcss's messages, which tell where a key came from."""
+    def __init__(self):
+        self.show = bool(os.environ.get("DVDCSS_VERBOSE"))
+        os.environ["DVDCSS_VERBOSE"] = "2"
+        self.file = tempfile.TemporaryFile()
+        # The library writes to file descriptor 2; keep our own stderr apart.
+        sys.stderr = os.fdopen(os.dup(2), "w", buffering=1)
+        os.dup2(self.file.fileno(), 2)
+        self.start = 0
+
+    def mark(self):
+        self.start = os.lseek(2, 0, os.SEEK_END)
+
+    def text(self):
+        return os.pread(2, 1 << 20, self.start).decode("utf-8", "replace")
+
+    def echo(self):
+        """Pass the messages on if the user asked for them."""
+        if self.show and self.text():
+            print("\n" + self.text().rstrip(), file=sys.stderr)
+
+
 class Disc:
     def __init__(self, path):
+        self.log = CssLog()
         try:
             lib = ctypes.CDLL("libdvdcss.so.2")
         except OSError as e:
@@ -98,10 +129,53 @@ class Disc:
         self.handle = lib.dvdcss_open(os.fsencode(path))
         if not self.handle:
             fail(f"libdvdcss cannot open {path}")
+        self.log.echo()
+        self.region = re.search(r"drive (region\(s\).*)", self.log.text())
         self.buf = ctypes.create_string_buffer(CHUNK * SECTOR)
 
     def load_key(self, sector):
         return self.lib.dvdcss_seek(self.handle, sector, SEEK_KEY) >= 0
+
+    def find_key(self, sector):
+        """Get a key, reporting progress. Return where it came from, or None."""
+        self.log.mark()
+        done = threading.Event()
+
+        def progress():
+            told = False
+            began = time.monotonic()
+            dots = 0
+            while not done.wait(0.5):
+                if not told and "cracking title key" in self.log.text():
+                    told = True
+                    print("working it out from the video ", end="", flush=True)
+                if (time.monotonic() - began) // 10 > dots:
+                    dots += 1
+                    print(".", end="", flush=True)
+            if told or dots:
+                print(" ", end="")
+
+        ticker = threading.Thread(target=progress)
+        ticker.start()
+        try:
+            found = self.load_key(sector)
+        finally:
+            done.set()
+            ticker.join()
+        text = self.log.text()
+        if not found:
+            source = None
+        elif "found in cache" in text:
+            source = "cache"
+        elif "unencrypted title" in text or "no scrambled sectors" in text:
+            source = "none"
+        elif "cracking title key" in text:
+            source = "cracked"
+        elif "getting title key" in text:
+            source = "drive"
+        else:
+            source = "unknown"
+        return source
 
     def read(self, sector, count, decrypt=False):
         """Return up to count sectors, or b"" if the first is unreadable."""
@@ -141,14 +215,14 @@ def directory(disc, sector, size):
 
 
 def vob_ranges(disc, total):
-    """Return sorted, non-overlapping [(start, end, key sector)]."""
+    """Return sorted, non-overlapping [(start, end, key sector)] and key names."""
     pvd = disc.read(16, 1)
     if pvd[:6] != b"\x01CD001":
-        return []
+        return [], {}
     root = directory(disc, int.from_bytes(pvd[158:162], "little"),
                      int.from_bytes(pvd[166:170], "little"))
     if "VIDEO_TS" not in root:
-        return []
+        return [], {}
     files = {name: extent for name, extent in
              directory(disc, *root["VIDEO_TS"]).items()
              if name.endswith(".VOB") and extent[1]}
@@ -161,25 +235,56 @@ def vob_ranges(disc, total):
         if start < end:
             ranges.append((start, end, key))
     ranges.sort()
+    names = {start: name for name, (start, _) in files.items()}
     return [(s, min(e, ranges[i + 1][0]) if i + 1 < len(ranges) else e, k)
-            for i, (s, e, k) in enumerate(ranges)]
+            for i, (s, e, k) in enumerate(ranges)], names
+
+
+def find_keys(disc, ranges, names, device):
+    """Get all keys up front. Return the key sectors that have none."""
+    keys = sorted({k for _, _, k in ranges})
+    if not keys:
+        return set()
+    print(f"    Getting keys for {len(keys)} video sections", flush=True)
+    results = {"cache": "found in the key cache", "drive": "supplied by the drive",
+               "cracked": "worked out from the video", "none": "not encrypted",
+               "unknown": "found", None: "NOT FOUND"}
+    counts = dict.fromkeys(results, 0)
+    no_key = set()
+    for number, key in enumerate(keys, 1):
+        name = names.get(key, f"sector {key}")
+        print(f"    [{number:2}/{len(keys)}] {name}: ", end="", flush=True)
+        began = time.monotonic()
+        source = disc.find_key(key)
+        counts[source] += 1
+        print(f"{results[source]} ({time.monotonic() - began:.0f} s)", flush=True)
+        disc.log.echo()
+        if source is None:
+            no_key.add(key)
+    print("    Keys: " + ", ".join(f"{n} {results[s]}"
+                                    for s, n in counts.items() if n), flush=True)
+    if device and (counts["cracked"] or no_key):
+        print("    The drive did not supply every key; its region may be unset"
+              " or not match the disc")
+        if disc.region:
+            print(f"    Drive {disc.region[1]}")
+    return no_key
 
 
 def copy(source, dest, size, errors):
-    os.environ.setdefault("DVDCSS_CACHE", "off")
+    # Keep keys for discs only: images are easily confused with each other.
+    device = stat.S_ISBLK(os.stat(source).st_mode)
+    if not device:
+        os.environ.setdefault("DVDCSS_CACHE", "off")
+    cached = os.environ.get("DVDCSS_CACHE") != "off"
+    hint = " (see TROUBLESHOOTING in dvd2chd(1))"
+    if cached:
+        hint = ("; a saved key may be wrong, so try again with"
+                " DVDCSS_CACHE=off in front of the command")
     total = size // SECTOR
     disc = Disc(source)
-    ranges = vob_ranges(disc, total)
-
-    keys = sorted({k for _, _, k in ranges})
-    if keys:
-        print(f"    Getting keys for {len(keys)} video sections"
-              " (this can take a while)", flush=True)
-    no_key = set()
-    for key in keys:
-        if not disc.load_key(key):
-            no_key.add(key)
-            warn(f"no key found for the video at sector {key}")
+    ranges, names = vob_ranges(disc, total)
+    no_key = find_keys(disc, ranges, names, device)
 
     # Cover the whole disc: plain data between and around the VOBs.
     plan, pos = [], 0
@@ -195,6 +300,7 @@ def copy(source, dest, size, errors):
     skipped = 0
     began = shown = time.monotonic()
     tty = sys.stdout.isatty()
+    step = 0
     with open(dest, "wb") as out:
         for start, end, key in plan:
             # Without a key, libdvdcss would turn scrambled video into garbage
@@ -220,23 +326,112 @@ def copy(source, dest, size, errors):
                     _, _, bad = count_packs(data)
                     if bad is not None:
                         fail(f"could not decrypt sector {pos + bad // SECTOR}"
-                             " (see TROUBLESHOOTING in dvd2chd(1))")
+                             + hint)
                     if decrypt and not video.plausible(
                             data, pos + len(data) // SECTOR >= end):
                         fail(f"the video near sector {pos} was decrypted with"
-                             " a wrong key (see TROUBLESHOOTING in dvd2chd(1))")
+                             " a wrong key" + hint)
                 out.write(data)
                 pos += len(data) // SECTOR
                 now = time.monotonic()
-                if tty and now - shown >= 1:
+                # Update in place on a terminal; print lines into a pipe or log.
+                if (now - shown >= 1 if tty else pos * 20 // total > step):
                     shown = now
-                    rate = pos * SECTOR / (now - began) / 1e6
-                    print(f"\r    {pos / total:6.1%}  {rate:.1f} MB/s   ",
-                          end="", flush=True)
+                    step = pos * 20 // total
+                    speed = pos / max(now - began, 0.001)
+                    left = round((total - pos) / speed)
+                    print(f"{chr(13) if tty else ''}    Copied {pos / total:6.1%}"
+                          f"  {speed * SECTOR / 1e6:.1f} MB/s"
+                          f"  {left // 60}:{left % 60:02} left  ",
+                          end="" if tty else "\n", flush=True)
     if tty:
-        print("\r    100.0%" + " " * 16)
+        print("\r    Copied 100.0%" + " " * 30)
     if skipped:
         warn(f"{skipped} unreadable sectors were replaced with zeros")
+    return 0
+
+
+def disc_type(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        # CDROM_DRIVE_STATUS, waiting for a disc that is still spinning up
+        for _ in range(30):
+            status = fcntl.ioctl(fd, 0x5326, 0x7FFFFFFF)
+            if status != 3:                         # CDS_DRIVE_NOT_READY
+                break
+            time.sleep(1)
+        kind = fcntl.ioctl(fd, 0x5327) if status in (0, 4) else 0
+    except OSError:
+        kind = 101                                  # not an optical drive
+    finally:
+        os.close(fd)
+    # CDROM_DISC_STATUS values
+    print({100: "audio", 105: "mixed", 103: "xa", 104: "xa",
+           101: "data", 102: "data"}.get(kind, "none"))
+    return 0
+
+
+def frames(msf):
+    if ":" not in msf:
+        if int(msf) % 588:
+            raise ValueError("position is not on a frame boundary")
+        return int(msf) // 588                      # given in samples
+    m, s, f = map(int, msf.split(":"))
+    return (m * 60 + s) * 75 + f
+
+
+def toc2cue(toc, cue):
+    """Write a cue sheet for an audio TOC as made by "cdrdao read-cd".
+
+    chdman can read TOC files, but it records gaps between tracks as missing
+    from the image although they are in it, which shifts the later tracks.
+    """
+    with open(toc, encoding="utf-8", errors="replace") as f:
+        text = re.sub(r"^\s*//.*$", "", f.read(), flags=re.M)
+    # Drop CD-TEXT blocks, whose titles could look like statements.
+    text = re.sub(r"^\s*CD_TEXT\s*\{.*?^\}", "", text, flags=re.M | re.S)
+    head, *tracks = re.split(r"^\s*TRACK\s+", text, flags=re.M)
+    if not tracks:
+        fail(f"no tracks in {toc}")
+    image = None
+    lines = []
+    for number, track in enumerate(tracks, 1):
+        if not track.startswith("AUDIO"):
+            fail(f"track {number} is a data track; only audio CDs are supported")
+        files = re.findall(r'^\s*(?:AUDIO)?FILE\s+"([^"]+)"\s+(?:#\d+\s+)?'
+                           r"([\d:]+)(?:\s+([\d:]+))?\s*$", track, flags=re.M)
+        if (len(files) != 1 or files[0][0].lower().endswith(".wav")
+                or re.search(r"^\s*(SILENCE|ZERO|PREGAP|SWAP)\b", track, flags=re.M)):
+            fail(f"track {number} of {toc} has a layout that is not supported;"
+                 " use a cue sheet instead")
+        name, start, _ = files[0]
+        if image not in (None, name):
+            fail(f"{toc} uses several image files; use a cue sheet instead")
+        image = name
+        start = frames(start)
+        gap = re.search(r"^\s*START(?:\s+([\d:]+))?\s*$", track, flags=re.M)
+        gap = frames(gap[1]) if gap and gap[1] else 0
+        lines.append(f"  TRACK {number:02} AUDIO")
+        if "\nPRE_EMPHASIS" in track:
+            lines.append("    FLAGS PRE")
+        points = [(0, start), (1, start + gap)] if gap else [(1, start)]
+        for index, at in points:
+            lines.append(f"    INDEX {index:02} {at // 4500:02}:"
+                         f"{at // 75 % 60:02}:{at % 75:02}")
+    path = os.path.join(os.path.dirname(os.path.abspath(toc)), image)
+    if not os.path.isfile(path):
+        fail(f"image file not found: {path}")
+    # cdrdao images are big-endian, but cue sheets need little-endian audio.
+    # (chdman ignores the MOTOROLA keyword, so swap the bytes here.)
+    target = os.path.splitext(cue)[0] + ".le.bin"
+    with open(path, "rb") as src, open(target, "wb") as dst:
+        while data := src.read(2352 * 512):
+            samples = array.array("H", data)
+            samples.byteswap()
+            dst.write(samples.tobytes())
+    with open(cue, "w", encoding="utf-8") as f:
+        f.write(f'FILE "{os.path.basename(target)}" BINARY\n'
+                + "\n".join(lines) + "\n")
     return 0
 
 
@@ -245,9 +440,13 @@ def main():
     try:
         if len(args) == 2 and args[0] == "check":
             return check(args[1])
+        if len(args) == 2 and args[0] == "type":
+            return disc_type(args[1])
+        if len(args) == 3 and args[0] == "toc2cue":
+            return toc2cue(args[1], args[2])
         if len(args) == 5 and args[0] == "copy":
             return copy(args[1], args[2], int(args[3]), args[4])
-    except OSError as e:
+    except (OSError, ValueError) as e:
         fail(str(e))
     except KeyboardInterrupt:
         return 130

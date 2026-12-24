@@ -8,7 +8,7 @@ _dvd2chd()
 
     case $prev in
         -i|--input)
-            _filedir '@(iso|ISO)'
+            _filedir '@(iso|ISO|cue|CUE|toc|TOC|bin|BIN)'
             [[ $cur == /dev/* ]] &&
                 COMPREPLY+=($(compgen -G "$cur*" | grep -E '^/dev/(sr[0-9]+|dvd|cdrom)$'))
             return
@@ -22,11 +22,11 @@ _dvd2chd()
             return
             ;;
         -s|--hunk-size)
-            COMPREPLY=($(compgen -W '2048 4096 8192 16384 32768 65536' -- "$cur"))
+            COMPREPLY=($(compgen -W '2048 4096 8192 16384 32768 65536 2448 19584' -- "$cur"))
             return
             ;;
         -c|--compression)
-            COMPREPLY=($(compgen -W 'none zlib zstd lzma huff flac' -- "$cur"))
+            COMPREPLY=($(compgen -W 'none zlib zstd lzma huff flac cdlz cdzl cdzs cdfl' -- "$cur"))
             return
             ;;
         -n|--name|-h|--help|-V|--version)
