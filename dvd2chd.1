@@ -1,0 +1,147 @@
+.\" SPDX-License-Identifier: GPL-3.0-or-later
+.TH DVD2CHD 1 2026-12-24 "dvd2chd 1.1.0" "User Commands"
+.SH NAME
+dvd2chd \- convert a DVD movie or Nuon game disc to an unencrypted CHD image
+.SH SYNOPSIS
+.B dvd2chd
+.RI [ OPTION ]...
+.SH DESCRIPTION
+.B dvd2chd
+copies a DVD sector for sector, decrypting any CSS\-encrypted video with
+libdvdcss on the way.
+It then checks that no scrambled video remains, converts the image to MAME's
+CHD format and verifies the result.
+.PP
+Because the whole disc is copied, this works for ordinary movies, Nuon games
+and Nuon\-enhanced movies alike.
+Menus, extra content and the original disc layout are kept, and nothing is
+re\-encoded.
+.PP
+Temporary files are removed on exit, and the CHD appears under its final name
+only after it has been verified.
+.SH OPTIONS
+.TP
+.BR \-i ", " \-\-input =\fIPATH\fR
+What to convert (default:
+.IR /dev/sr0 ).
+.I PATH
+can be:
+.RS
+.IP \(bu 2
+a DVD drive;
+.IP \(bu 2
+an ISO image. A decrypted image is converted exactly as it is. An encrypted
+one is copied and decrypted like a disc;
+.IP \(bu 2
+a directory that contains
+.IR VIDEO_TS .
+It must already be decrypted. All of its contents are included.
+.RE
+.TP
+.BR \-o ", " \-\-output =\fIDIR\fR
+Directory for the finished files, created if needed (default: the current
+directory).
+.TP
+.BR \-w ", " \-\-workdir =\fIDIR\fR
+Directory for temporary files, created if needed (default: the output
+directory).
+Copying a disc needs its full size here, up to 8.5 GB.
+.TP
+.BR \-n ", " \-\-name =\fINAME\fR
+Base name of the output files, without an extension (default: the disc label).
+.TP
+.BR \-k ", " \-\-keep\-iso
+Also keep the decrypted ISO image, as
+.IR NAME .iso.
+No copy is made if the input was already a decrypted ISO image.
+.TP
+.BR \-e ", " \-\-errors =\fIMODE\fR
+What to do when part of the disc cannot be read:
+.B abort
+(the default),
+.B skip\-block
+or
+.BR skip\-blocks .
+Unreadable parts are filled with zeros:
+.B skip\-block
+retries and skips one sector at a time, while
+.B skip\-blocks
+skips up to 64 at once, which is faster but loses more.
+.TP
+.BR \-s ", " \-\-hunk\-size =\fIBYTES\fR
+CHD hunk size: a multiple of 2048, up to 1048576.
+The default is chosen by
+.BR chdman (1).
+.TP
+.BR \-c ", " \-\-compression =\fILIST\fR
+Comma\-separated CHD codecs, passed to
+.BR chdman (1),
+for example
+.B zlib
+or
+.BR none .
+.TP
+.BR \-f ", " \-\-force
+Overwrite existing output files.
+.TP
+.BR \-h ", " \-\-help
+Show a summary of the options and exit.
+.TP
+.BR \-V ", " \-\-version
+Show the version and exit.
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+A step failed.
+.TP
+.B 2
+Invalid usage.
+.SH EXAMPLES
+Convert the disc in the default drive:
+.PP
+.EX
+dvd2chd \-o ~/chd
+.EE
+.PP
+Use a scratch disk for temporary files, and keep the ISO image:
+.PP
+.EX
+dvd2chd \-i /dev/sr1 \-o ~/chd \-w /scratch \-n My_Movie \-k
+.EE
+.PP
+Convert an existing image:
+.PP
+.EX
+dvd2chd \-i movie.iso \-o ~/chd
+.EE
+.SH TROUBLESHOOTING
+.TP
+.B Key errors, or video that could not be decrypted
+Check that libdvdcss is installed and that the drive's region is set to match
+the disc.
+Playing the disc in VLC for a few seconds first can help.
+If it still fails, make a decrypted backup with MakeMKV (in RPM Fusion's
+nonfree repository) and pass the resulting ISO image to
+.BR \-\-input .
+.TP
+.B Read errors on a disc that plays normally
+Some discs contain deliberately unreadable sectors.
+Try
+.BR \-\-errors=skip\-blocks .
+.TP
+.B Permission denied on the drive
+Log in at the machine's own desktop, or add your user to the
+.B cdrom
+group.
+.SH NOTES
+Laws on circumventing DVD encryption vary by country.
+.SH COPYRIGHT
+License GPLv3+: GNU GPL version 3 or later.
+This is free software: you are free to change and redistribute it.
+There is NO WARRANTY, to the extent permitted by law.
+.SH SEE ALSO
+.BR chdman (1),
+.BR genisoimage (1)

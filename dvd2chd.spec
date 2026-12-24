@@ -1,0 +1,53 @@
+Name:           dvd2chd
+Version:        1.1.0
+Release:        2%{?dist}
+Summary:        Convert DVD movies and Nuon games to unencrypted CHD images
+
+License:        GPL-3.0-or-later
+Source0:        dvd2chd
+Source1:        dvd2chd.1
+Source2:        dvd2chd.bash-completion
+Source3:        LICENSE
+Source4:        dvd-image
+BuildArch:      noarch
+
+Requires:       bash
+Requires:       coreutils
+Requires:       grep
+Requires:       sed
+Requires:       util-linux
+Requires:       python3
+Requires:       genisoimage
+Requires:       mame-tools
+# Loaded at run time by dvd-image. Not in Fedora: see RPM Fusion free-tainted.
+Requires:       libdvdcss
+Recommends:     bash-completion
+
+%description
+dvd2chd copies a DVD sector for sector, decrypting any CSS-encrypted video,
+checks that no scrambled video remains, then converts the image to MAME's CHD
+format and verifies the result. It handles movies, Nuon games and Nuon-enhanced
+movies, and also accepts ISO images and VIDEO_TS directories.
+
+%prep
+%setup -q -c -T
+cp -p %{SOURCE3} .
+
+%build
+
+%install
+install -Dpm 0755 %{SOURCE0} %{buildroot}%{_bindir}/dvd2chd
+install -Dpm 0755 %{SOURCE4} %{buildroot}%{_libexecdir}/dvd2chd/dvd-image
+install -Dpm 0644 %{SOURCE1} %{buildroot}%{_mandir}/man1/dvd2chd.1
+install -Dpm 0644 %{SOURCE2} %{buildroot}%{bash_completions_dir}/dvd2chd
+
+%check
+bash -n %{SOURCE0}
+bash -n %{SOURCE2}
+
+%files
+%license LICENSE
+%{_bindir}/dvd2chd
+%{_libexecdir}/dvd2chd/
+%{_mandir}/man1/dvd2chd.1*
+%{bash_completions_dir}/dvd2chd

@@ -1,0 +1,251 @@
+#!/bin/bash
+# dvd2chd - convert a DVD movie or Nuon game disc to an unencrypted CHD image
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+set -uo pipefail
+export LC_ALL=C.UTF-8
+
+PROG=dvd2chd
+VERSION=1.1.0
+
+# Use the helper next to this script when run from the source directory.
+helper=$(dirname -- "$(realpath -- "$0")")/dvd-image
+[[ -x $helper ]] || helper=/usr/libexec/dvd2chd/dvd-image
+
+input=/dev/sr0
+outdir=.
+workbase=
+name=
+errors=abort
+hunksize=
+compression=
+keep_iso=0
+force=0
+
+tmp=
+partial=
+
+usage() {
+    cat <<USAGE
+Usage: $PROG [OPTION]...
+Convert a DVD movie or Nuon game disc to an unencrypted CHD image.
+
+  -i, --input=PATH        DVD drive, ISO image, or directory containing
+                          VIDEO_TS (default: /dev/sr0)
+  -o, --output=DIR        directory for the finished files (default: .)
+  -w, --workdir=DIR       directory for temporary files (default: output DIR)
+  -n, --name=NAME         base name of the output (default: disc label)
+  -k, --keep-iso          also keep the decrypted ISO image
+  -e, --errors=MODE       on read errors: abort, skip-block or skip-blocks
+                          (default: abort)
+  -s, --hunk-size=BYTES   CHD hunk size (default: chdman's default)
+  -c, --compression=LIST  CHD compression codecs (default: chdman's default)
+  -f, --force             overwrite existing output files
+  -h, --help              show this help and exit
+  -V, --version           show the version and exit
+
+See the dvd2chd(1) man page for details.
+USAGE
+}
+
+say()  { printf '==> %s\n' "$*"; }
+warn() { printf '%s: warning: %s\n' "$PROG" "$*" >&2; }
+die()  { printf '%s: error: %s\n' "$PROG" "$*" >&2; exit 1; }
+bad_usage() {
+    printf '%s: %s\n' "$PROG" "$*" >&2
+    printf "Try '%s --help' for more information.\n" "$PROG" >&2
+    exit 2
+}
+
+cleanup() {
+    [[ -n $partial ]] && rm -f -- "$partial"
+    [[ -n $tmp ]] && rm -rf -- "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+volume_label() {
+    isoinfo -d -i "$1" 2>/dev/null | sed -n 's/^Volume id: *//p' | head -n 1
+}
+
+check_space() {
+    local dir=$1 need=$2 avail
+    avail=$(df --output=avail -B1 -- "$dir" | tail -n 1)
+    (( avail >= need )) || die "not enough space in $dir: need about" \
+        "$(numfmt --to=iec "$need"), have $(numfmt --to=iec "$avail")"
+}
+
+# Copy every sector, decrypting the video on the way.
+copy_disc() {
+    say "Copying $input"
+    "$helper" copy "$input" "$tmp/image.iso" "$size" "$errors" || exit 1
+}
+
+build_iso() {
+    say "Building ISO image"
+    genisoimage -quiet -dvd-video -V "$label" -o "$tmp/image.iso" "$1" ||
+        die "genisoimage failed"
+}
+
+opts=$(getopt -n "$PROG" -o i:o:w:n:ke:s:c:fhV \
+    -l input:,output:,workdir:,name:,keep-iso,errors:,hunk-size:,compression:,force,help,version \
+    -- "$@") || bad_usage "invalid arguments"
+eval set -- "$opts"
+while :; do
+    case $1 in
+        -i|--input)       input=$2; shift 2 ;;
+        -o|--output)      outdir=$2; shift 2 ;;
+        -w|--workdir)     workbase=$2; shift 2 ;;
+        -n|--name)        name=$2; shift 2 ;;
+        -k|--keep-iso)    keep_iso=1; shift ;;
+        -e|--errors)      errors=$2; shift 2 ;;
+        -s|--hunk-size)   hunksize=$2; shift 2 ;;
+        -c|--compression) compression=$2; shift 2 ;;
+        -f|--force)       force=1; shift ;;
+        -h|--help)        usage; exit 0 ;;
+        -V|--version)     echo "$PROG $VERSION"; exit 0 ;;
+        --)               shift; break ;;
+    esac
+done
+(( $# == 0 )) || bad_usage "unexpected argument: $1"
+
+case $errors in
+    abort|skip-block|skip-blocks) ;;
+    *) bad_usage "invalid --errors mode: $errors" ;;
+esac
+if [[ -n $hunksize ]]; then
+    [[ $hunksize =~ ^[1-9][0-9]{0,6}$ ]] &&
+        (( hunksize % 2048 == 0 && hunksize <= 1048576 )) ||
+        bad_usage "--hunk-size must be a multiple of 2048, up to 1048576"
+fi
+[[ $name != */* && $name != .* ]] ||
+    bad_usage "--name must not contain '/' or start with '.'"
+
+for cmd in genisoimage isoinfo chdman python3; do
+    command -v "$cmd" >/dev/null || die "required command not found: $cmd"
+done
+
+[[ -e $input ]] || die "input not found: $input"
+[[ -r $input ]] || die "cannot read $input (permission denied)"
+input=$(realpath -- "$input")
+if [[ -d $input ]]; then
+    kind=dir
+    [[ -d $input/VIDEO_TS ]] ||
+        die "$input has no VIDEO_TS directory inside it"
+elif [[ -b $input ]]; then
+    kind=device
+elif [[ -f $input ]]; then
+    kind=iso
+else
+    die "unsupported input: $input"
+fi
+
+mkdir -p -- "$outdir" || die "cannot create $outdir"
+outdir=$(realpath -- "$outdir")
+workbase=${workbase:-$outdir}
+mkdir -p -- "$workbase" || die "cannot create $workbase"
+workbase=$(realpath -- "$workbase")
+[[ -w $outdir ]] || die "cannot write to $outdir"
+[[ -w $workbase ]] || die "cannot write to $workbase"
+
+case $kind in
+    dir)
+        label=$(basename -- "$input")
+        size=$(du -sLB1 -- "$input" | cut -f1)
+        ;;
+    iso)
+        label=$(volume_label "$input")
+        size=$(stat -c %s -- "$input")
+        ;;
+    device)
+        size=$(blockdev --getsize64 "$input") && (( size > 0 )) ||
+            die "cannot read the disc in $input (is one inserted?)"
+        label=$(volume_label "$input")
+        ;;
+esac
+if [[ -z $name ]]; then
+    name=$label
+    [[ $kind == iso && -z $name ]] && name=$(basename -- "${input%.*}")
+    name=$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '_' | sed 's/^[._]*//')
+    name=${name:-DVD}
+fi
+label=$(printf '%s' "${label:-$name}" | tr 'a-z' 'A-Z' | tr -c 'A-Z0-9_' '_')
+label=${label:0:32}
+
+chd=$outdir/$name.chd
+iso=$outdir/$name.iso
+if (( ! force )); then
+    [[ ! -e $chd ]] || die "$chd already exists (use --force to overwrite)"
+    (( ! keep_iso )) || [[ $kind == iso || ! -e $iso ]] ||
+        die "$iso already exists (use --force to overwrite)"
+fi
+if (( keep_iso )) && [[ -e $iso && $iso -ef $input ]]; then
+    die "the kept ISO would overwrite the input; choose another --name or --output"
+fi
+
+tmp=$(mktemp -d -- "$workbase/.dvd2chd.XXXXXXXX") ||
+    die "cannot create a temporary directory in $workbase"
+
+source_iso=$tmp/image.iso
+case $kind in
+    dir)
+        check_space "$workbase" "$size"
+        build_iso "$input"
+        ;;
+    device)
+        check_space "$workbase" "$size"
+        copy_disc
+        ;;
+    iso)
+        say "Checking $input for encryption"
+        "$helper" check "$input"
+        case $? in
+            0)  # Already decrypted: use it untouched, keeping its layout.
+                source_iso=$input
+                ;;
+            3)
+                check_space "$workbase" "$size"
+                copy_disc
+                ;;
+            4)  # No DVD-Video content, so there is nothing to decrypt.
+                say "No DVD video found (normal for a game); converting as it is"
+                source_iso=$input
+                ;;
+            *)  die "could not check $input" ;;
+        esac
+        ;;
+esac
+
+if [[ $source_iso != "$input" ]]; then
+    say "Checking that the image is decrypted"
+    "$helper" check "$source_iso"
+    case $? in
+        0) ;;
+        3) die "the image is still encrypted (see TROUBLESHOOTING in dvd2chd(1))" ;;
+        4) say "No DVD video found (normal for a game)" ;;
+        *) die "could not check the image" ;;
+    esac
+fi
+
+check_space "$outdir" "$(stat -c %s -- "$source_iso")"
+partial=$(mktemp -u -- "$outdir/.$name.XXXXXXXX.chd")
+args=(-i "$source_iso" -o "$partial")
+[[ -n $hunksize ]] && args+=(-hs "$hunksize")
+[[ -n $compression ]] && args+=(-c "$compression")
+say "Creating CHD"
+chdman createdvd "${args[@]}" || die "chdman createdvd failed"
+say "Verifying CHD"
+chdman verify -i "$partial" || die "CHD verification failed"
+
+if (( keep_iso )); then
+    if [[ $source_iso == "$input" ]]; then
+        say "Input ISO was already usable; not making another copy"
+    else
+        mv -f -- "$source_iso" "$iso" || die "cannot write $iso"
+        say "ISO: $iso"
+    fi
+fi
+mv -f -- "$partial" "$chd" || die "cannot write $chd"
+partial=
+say "CHD: $chd"

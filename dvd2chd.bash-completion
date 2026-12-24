@@ -1,0 +1,43 @@
+# bash completion for dvd2chd                              -*- shell-script -*-
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+_dvd2chd()
+{
+    local cur prev words cword split
+    _init_completion -s || return
+
+    case $prev in
+        -i|--input)
+            _filedir '@(iso|ISO)'
+            [[ $cur == /dev/* ]] &&
+                COMPREPLY+=($(compgen -G "$cur*" | grep -E '^/dev/(sr[0-9]+|dvd|cdrom)$'))
+            return
+            ;;
+        -o|--output|-w|--workdir)
+            _filedir -d
+            return
+            ;;
+        -e|--errors)
+            COMPREPLY=($(compgen -W 'abort skip-block skip-blocks' -- "$cur"))
+            return
+            ;;
+        -s|--hunk-size)
+            COMPREPLY=($(compgen -W '2048 4096 8192 16384 32768 65536' -- "$cur"))
+            return
+            ;;
+        -c|--compression)
+            COMPREPLY=($(compgen -W 'none zlib zstd lzma huff flac' -- "$cur"))
+            return
+            ;;
+        -n|--name|-h|--help|-V|--version)
+            return
+            ;;
+    esac
+    $split && return
+
+    COMPREPLY=($(compgen -W '--input= --output= --workdir= --name= --keep-iso
+        --errors= --hunk-size= --compression= --force --help --version
+        -i -o -w -n -k -e -s -c -f -h -V' -- "$cur"))
+    [[ ${COMPREPLY-} == *= ]] && compopt -o nospace
+} &&
+    complete -F _dvd2chd dvd2chd

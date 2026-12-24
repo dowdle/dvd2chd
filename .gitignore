@@ -1,0 +1,20 @@
+# Disc images: never commit these
+*.iso
+*.chd
+*.bin
+*.cue
+*.img
+*.map
+VIDEO_TS/
+
+# Build output
+rpms/
+*.rpm
+
+# Temporary files and logs
+.dvd2chd.*
+*.log
+__pycache__/
+
+# Private notes
+testing-instructions.txt

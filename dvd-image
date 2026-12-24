@@ -1,0 +1,258 @@
+#!/usr/bin/python3 -I
+# dvd-image - copy or check a DVD image; helper for dvd2chd
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""
+dvd-image copy SOURCE DEST SIZE ERRORS   sector-for-sector copy, decrypting VOBs
+dvd-image check IMAGE                    look for scrambled video sectors
+
+Exit status: 0 = clean, 1 = failed, 3 = scrambled video, 4 = no DVD video
+"""
+import ctypes
+import os
+import re
+import sys
+import time
+
+SECTOR = 2048
+CHUNK = 64                      # sectors per read
+SEEK_KEY = 2                    # DVDCSS_SEEK_KEY
+READ_DECRYPT = 1                # DVDCSS_READ_DECRYPT
+WINDOW = 300                    # video packs per plausibility check
+
+
+def fail(message):
+    print(f"\ndvd2chd: error: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def warn(message):
+    print(f"dvd2chd: warning: {message}", file=sys.stderr)
+
+
+def count_packs(data):
+    """Return (video packs, scrambled packs, offset of first scrambled)."""
+    packs = scrambled = 0
+    first = None
+    for o in range(0, len(data) - SECTOR + 1, SECTOR):
+        if data[o:o + 4] != b"\x00\x00\x01\xba":
+            continue
+        packs += 1
+        sid = data[o + 17]
+        # private stream 1, MPEG audio and MPEG video carry the flags
+        if (sid == 0xBD or 0xC0 <= sid <= 0xEF) and data[o + 20] & 0x30:
+            scrambled += 1
+            if first is None:
+                first = o
+    return packs, scrambled, first
+
+
+def check(path):
+    packs = scrambled = 0
+    with open(path, "rb") as f:
+        while data := f.read(SECTOR * 1024):
+            p, s, _ = count_packs(data)
+            packs += p
+            scrambled += s
+    print(f"    {packs} video packs, {scrambled} scrambled")
+    return 4 if not packs else 3 if scrambled else 0
+
+
+class VideoCheck:
+    """Notice video that was decrypted with a wrong key.
+
+    Decrypting clears the scramble flags even if the key was wrong. Real MPEG
+    video has start codes in most packs; wrongly decrypted video has almost none.
+    """
+    def __init__(self):
+        self.packs = self.with_code = 0
+
+    def plausible(self, data, last):
+        for o in range(0, len(data) - SECTOR + 1, SECTOR):
+            if (data[o:o + 4] != b"\x00\x00\x01\xba"
+                    or data[o + 17] & 0xF0 != 0xE0):
+                continue
+            self.packs += 1
+            # Only bytes from 0x80 on are ever scrambled.
+            if data.find(b"\x00\x00\x01", o + 0x80, o + SECTOR) >= 0:
+                self.with_code += 1
+        # At the end of a section, judge a smaller remainder too.
+        if self.packs < (WINDOW // 3 if last else WINDOW):
+            return True
+        good = self.with_code >= self.packs * 0.03
+        self.packs = self.with_code = 0
+        return good
+
+
+class Disc:
+    def __init__(self, path):
+        try:
+            lib = ctypes.CDLL("libdvdcss.so.2")
+        except OSError as e:
+            fail(f"cannot load libdvdcss: {e}")
+        lib.dvdcss_open.argtypes = [ctypes.c_char_p]
+        lib.dvdcss_open.restype = ctypes.c_void_p
+        lib.dvdcss_seek.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        lib.dvdcss_read.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                    ctypes.c_int, ctypes.c_int]
+        self.lib = lib
+        self.handle = lib.dvdcss_open(os.fsencode(path))
+        if not self.handle:
+            fail(f"libdvdcss cannot open {path}")
+        self.buf = ctypes.create_string_buffer(CHUNK * SECTOR)
+
+    def load_key(self, sector):
+        return self.lib.dvdcss_seek(self.handle, sector, SEEK_KEY) >= 0
+
+    def read(self, sector, count, decrypt=False):
+        """Return up to count sectors, or b"" if the first is unreadable."""
+        if self.lib.dvdcss_seek(self.handle, sector, 0) != sector:
+            return b""
+        n = self.lib.dvdcss_read(self.handle, self.buf, count,
+                                 READ_DECRYPT if decrypt else 0)
+        return self.buf.raw[:n * SECTOR] if n > 0 else b""
+
+    def read_bytes(self, sector, size):
+        data = b""
+        while len(data) < size:
+            part = self.read(sector + len(data) // SECTOR,
+                             min(CHUNK, (size - len(data) + SECTOR - 1) // SECTOR))
+            if not part:
+                return b""
+            data += part
+        return data[:size]
+
+
+def directory(disc, sector, size):
+    """List an ISO 9660 directory as {name: (sector, size)}."""
+    entries = {}
+    data = disc.read_bytes(sector, min(size, 1 << 20))
+    pos = 0
+    while pos < len(data):
+        length = data[pos]
+        if length < 34:         # end of this sector's records
+            pos = (pos // SECTOR + 1) * SECTOR
+            continue
+        rec = data[pos:pos + length]
+        name = rec[33:33 + rec[32]].split(b";")[0].decode("ascii", "replace")
+        entries[name.upper()] = (int.from_bytes(rec[2:6], "little"),
+                                 int.from_bytes(rec[10:14], "little"))
+        pos += length
+    return entries
+
+
+def vob_ranges(disc, total):
+    """Return sorted, non-overlapping [(start, end, key sector)]."""
+    pvd = disc.read(16, 1)
+    if pvd[:6] != b"\x01CD001":
+        return []
+    root = directory(disc, int.from_bytes(pvd[158:162], "little"),
+                     int.from_bytes(pvd[166:170], "little"))
+    if "VIDEO_TS" not in root:
+        return []
+    files = {name: extent for name, extent in
+             directory(disc, *root["VIDEO_TS"]).items()
+             if name.endswith(".VOB") and extent[1]}
+    ranges = []
+    for name, (start, size) in files.items():
+        # All title VOBs in a set (VTS_nn_1 to _9) share one key.
+        m = re.fullmatch(r"(VTS_\d\d_)[2-9]\.VOB", name)
+        key = files.get(f"{m[1]}1.VOB", (start,))[0] if m else start
+        end = min(start + (size + SECTOR - 1) // SECTOR, total)
+        if start < end:
+            ranges.append((start, end, key))
+    ranges.sort()
+    return [(s, min(e, ranges[i + 1][0]) if i + 1 < len(ranges) else e, k)
+            for i, (s, e, k) in enumerate(ranges)]
+
+
+def copy(source, dest, size, errors):
+    os.environ.setdefault("DVDCSS_CACHE", "off")
+    total = size // SECTOR
+    disc = Disc(source)
+    ranges = vob_ranges(disc, total)
+
+    keys = sorted({k for _, _, k in ranges})
+    if keys:
+        print(f"    Getting keys for {len(keys)} video sections"
+              " (this can take a while)", flush=True)
+    no_key = set()
+    for key in keys:
+        if not disc.load_key(key):
+            no_key.add(key)
+            warn(f"no key found for the video at sector {key}")
+
+    # Cover the whole disc: plain data between and around the VOBs.
+    plan, pos = [], 0
+    for start, end, key in ranges:
+        if start > pos:
+            plan.append((pos, start, None))
+        if end > start:
+            plan.append((start, end, key))
+        pos = max(pos, end)
+    if pos < total:
+        plan.append((pos, total, None))
+
+    skipped = 0
+    began = shown = time.monotonic()
+    tty = sys.stdout.isatty()
+    with open(dest, "wb") as out:
+        for start, end, key in plan:
+            # Without a key, libdvdcss would turn scrambled video into garbage
+            # and clear its flags. Read it as it is, so that it is noticed.
+            decrypt = key is not None and key not in no_key
+            if decrypt and not disc.load_key(key):
+                fail(f"lost the key for the video at sector {key}")
+            video = VideoCheck()
+            pos = start
+            while pos < end:
+                want = min(CHUNK, end - pos)
+                data = disc.read(pos, want, decrypt)
+                if not data and want > 1 and errors != "skip-blocks":
+                    data = disc.read(pos, 1, decrypt)
+                if not data:
+                    if errors == "abort":
+                        fail(f"cannot read sector {pos} of {total}"
+                             " (see --errors in dvd2chd(1))")
+                    lost = want if errors == "skip-blocks" else 1
+                    data = bytes(lost * SECTOR)
+                    skipped += lost
+                if key is not None:
+                    _, _, bad = count_packs(data)
+                    if bad is not None:
+                        fail(f"could not decrypt sector {pos + bad // SECTOR}"
+                             " (see TROUBLESHOOTING in dvd2chd(1))")
+                    if decrypt and not video.plausible(
+                            data, pos + len(data) // SECTOR >= end):
+                        fail(f"the video near sector {pos} was decrypted with"
+                             " a wrong key (see TROUBLESHOOTING in dvd2chd(1))")
+                out.write(data)
+                pos += len(data) // SECTOR
+                now = time.monotonic()
+                if tty and now - shown >= 1:
+                    shown = now
+                    rate = pos * SECTOR / (now - began) / 1e6
+                    print(f"\r    {pos / total:6.1%}  {rate:.1f} MB/s   ",
+                          end="", flush=True)
+    if tty:
+        print("\r    100.0%" + " " * 16)
+    if skipped:
+        warn(f"{skipped} unreadable sectors were replaced with zeros")
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    try:
+        if len(args) == 2 and args[0] == "check":
+            return check(args[1])
+        if len(args) == 5 and args[0] == "copy":
+            return copy(args[1], args[2], int(args[3]), args[4])
+    except OSError as e:
+        fail(str(e))
+    except KeyboardInterrupt:
+        return 130
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+sys.exit(main())
