@@ -1,7 +1,7 @@
 .\" SPDX-License-Identifier: GPL-3.0-or-later
-.TH DVD2CHD 1 2026-12-24 "dvd2chd 1.4.0" "User Commands"
+.TH DVD2CHD 1 2026-12-31 "dvd2chd 1.5.0" "User Commands"
 .SH NAME
-dvd2chd \- convert a DVD movie, Nuon game or audio CD to a CHD image
+dvd2chd \- convert DVDs, Nuon games, audio CDs and music files to CHD images
 .SH SYNOPSIS
 .B dvd2chd
 .RI [ OPTION ]...
@@ -20,6 +20,9 @@ re\-encoded.
 Audio CDs are read with
 .BR cdrdao (1),
 including the gaps between tracks, and become CD\-type CHD images.
+.PP
+A directory of music files becomes one audio CD image per album; see
+.BR "MUSIC FILES" .
 .PP
 Temporary files are removed on exit, and the CHD appears under its final name
 only after it has been verified.
@@ -49,7 +52,9 @@ from an audio CD;
 .IP \(bu 2
 a directory that contains
 .IR VIDEO_TS .
-It must already be decrypted. All of its contents are included.
+It must already be decrypted. All of its contents are included;
+.IP \(bu 2
+a directory with music files in it or in directories below it.
 .RE
 .TP
 .BR \-o ", " \-\-output =\fIDIR\fR
@@ -89,6 +94,9 @@ retries and skips one sector at a time, while
 .B skip\-blocks
 skips up to 64 at once, which is faster but loses more.
 .TP
+.BR \-d ", " \-\-dry\-run
+For a directory of music files, only list the CHDs that would be made.
+.TP
 .BR \-F ", " \-\-fast
 Read audio CDs faster.
 Reads still overlap to prevent clicks, but are not repeated to verify them, and
@@ -121,6 +129,42 @@ Show a summary of the options and exit.
 .TP
 .BR \-V ", " \-\-version
 Show the version and exit.
+.SH MUSIC FILES
+Each directory that has music files in it is an album, and becomes an audio CD
+image named after it:
+.I Artist/Album
+becomes
+.IR "Artist \- Album.chd" .
+Any format that
+.BR ffmpeg (1)
+can decode works, such as MP3, FLAC, Ogg, Opus, M4A and WAV.
+Characters that are not allowed on an exFAT card are replaced with
+.BR _ .
+.PP
+Tracks are in the order of their disc and track number tags if every file has
+them, without repeats, and otherwise in the order of their file names.
+No pauses are added, and albums that run on between tracks still do.
+.PP
+If an album is a single file with a
+.I .cue
+sheet next to it, the sheet sets where its tracks start.
+.PP
+A CD holds 80 minutes and 99 tracks.
+Longer albums become several images, marked
+.BR "(Disc 1)" ,
+.B (Disc 2)
+and so on. They are divided by their disc numbers, if they have them, and a
+single track that is too long is cut.
+.PP
+Albums whose CHD already exists are skipped, unless
+.B \-\-force
+is given, so the same command also adds new albums.
+If an album fails, the others are still converted, and the exit status is 1.
+.B \-\-name
+can only be used with a single album.
+Each CD needs up to 850 MB for temporary files.
+.PP
+CD audio has no song titles.
 .SH MEMORY USE
 The FLAC codec of
 .BR chdman (1)
@@ -184,6 +228,13 @@ Convert an audio CD:
 dvd2chd \-n My_Album \-o ~/chd
 .EE
 .PP
+See which CHDs a music collection would make, then make them:
+.PP
+.EX
+dvd2chd \-i ~/Music \-o ~/chd \-\-dry\-run
+dvd2chd \-i ~/Music \-o ~/chd
+.EE
+.PP
 Convert an existing image:
 .PP
 .EX
@@ -242,4 +293,5 @@ There is NO WARRANTY, to the extent permitted by law.
 .SH SEE ALSO
 .BR cdrdao (1),
 .BR chdman (1),
+.BR ffmpeg (1),
 .BR genisoimage (1)

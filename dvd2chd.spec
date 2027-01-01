@@ -1,7 +1,7 @@
 Name:           dvd2chd
-Version:        1.4.0
+Version:        1.5.0
 Release:        1%{?dist}
-Summary:        Convert DVDs, Nuon games and audio CDs to CHD images
+Summary:        Convert DVDs, Nuon games, audio CDs and music to CHD images
 
 License:        GPL-3.0-or-later
 Source0:        dvd2chd
@@ -23,6 +23,8 @@ Requires:       cdrdao
 Requires:       mame-tools
 # Loaded at run time by dvd-image. Not in Fedora: see RPM Fusion free-tainted.
 Requires:       libdvdcss
+# For music files only
+Recommends:     /usr/bin/ffmpeg
 Recommends:     bash-completion
 
 %description
@@ -31,6 +33,7 @@ checks that no scrambled video remains, then converts the image to MAME's CHD
 format and verifies the result. It handles movies, Nuon games and Nuon-enhanced
 movies, and also accepts ISO images and VIDEO_TS directories. Audio CDs, and CD
 images with a cue sheet, become CD-type CHD images with their tracks and gaps.
+Folders of music files become one audio CD image per album.
 
 %prep
 %setup -q -c -T

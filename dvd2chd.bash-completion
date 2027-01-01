@@ -36,8 +36,8 @@ _dvd2chd()
     $split && return
 
     COMPREPLY=($(compgen -W '--input= --output= --workdir= --name= --keep-iso
-        --errors= --fast --hunk-size= --compression= --force --help --version
-        -i -o -w -n -k -e -F -s -c -f -h -V' -- "$cur"))
+        --errors= --dry-run --fast --hunk-size= --compression= --force --help --version
+        -i -o -w -n -k -e -d -F -s -c -f -h -V' -- "$cur"))
     [[ ${COMPREPLY-} == *= ]] && compopt -o nospace
 } &&
     complete -F _dvd2chd dvd2chd

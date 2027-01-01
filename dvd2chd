@@ -1,12 +1,12 @@
 #!/bin/bash
-# dvd2chd - convert a DVD movie, Nuon game or audio CD to a CHD image
+# dvd2chd - convert DVDs, Nuon games, audio CDs and music files to CHD images
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 set -uo pipefail
 export LC_ALL=C.UTF-8
 
 PROG=dvd2chd
-VERSION=1.4.0
+VERSION=1.5.0
 
 # Use the helper next to this script when run from the source directory.
 helper=$(dirname -- "$(realpath -- "$0")")/dvd-image
@@ -22,6 +22,7 @@ compression=
 keep_iso=0
 fast=0
 force=0
+dry_run=0
 
 tmp=
 partial=
@@ -32,10 +33,12 @@ limit=1
 usage() {
     cat <<USAGE
 Usage: $PROG [OPTION]...
-Convert a DVD movie, Nuon game or audio CD to an unencrypted CHD image.
+Convert a DVD movie, Nuon game, audio CD or folder of music files to an
+unencrypted CHD image.
 
-  -i, --input=PATH        disc drive, ISO image, CD image (.cue or .toc), or
-                          directory containing VIDEO_TS (default: /dev/sr0)
+  -i, --input=PATH        disc drive, ISO image, CD image (.cue or .toc),
+                          directory containing VIDEO_TS, or directory of music
+                          files, for one CHD per album (default: /dev/sr0)
   -o, --output=DIR        directory for the finished files (default: .)
   -w, --workdir=DIR       directory for temporary files (default: output DIR)
   -n, --name=NAME         base name of the output (default: disc label)
@@ -43,6 +46,7 @@ Convert a DVD movie, Nuon game or audio CD to an unencrypted CHD image.
                           .bin files for an audio CD
   -e, --errors=MODE       on DVD read errors: abort, skip-block or skip-blocks
                           (default: abort)
+  -d, --dry-run           only list the CHDs that music files would make
   -F, --fast              read audio CDs faster, with less error checking
   -s, --hunk-size=BYTES   CHD hunk size (default: chdman's default)
   -c, --compression=LIST  CHD compression codecs (default: chdman's default)
@@ -181,8 +185,81 @@ build_iso() {
         die "genisoimage failed"
 }
 
-opts=$(getopt -n "$PROG" -o i:o:w:n:ke:Fs:c:fhV \
-    -l input:,output:,workdir:,name:,keep-iso,errors:,fast,hunk-size:,compression:,force,help,version \
+# Convert folders of music files: one CHD per album folder.
+convert_music() {
+    local plan=$tmp/plan.json list=$tmp/list made=0 skipped=0 failed=0
+    local index=-1 length tracks title status
+    say "Looking for music in $input"
+    "$helper" albums "$input" "$plan" "$name" >"$list" || exit 1
+    [[ -s $list ]] || die "$input has no VIDEO_TS directory and no music files in it"
+    local count
+    count=$(wc -l <"$list")
+    while IFS=$'\t' read -r -u 3 length tracks title; do
+        index=$(( index + 1 ))
+        chd=$outdir/$title.chd
+        if (( ! tracks )); then
+            warn "skipping $title, because of the problem above"
+            failed=$(( failed + 1 ))
+            continue
+        fi
+        if (( dry_run )); then
+            printf '%3d tracks %3d:%02d  %s\n' "$tracks" $(( length / 4500 )) \
+                $(( length / 75 % 60 )) "$title.chd"
+            continue
+        fi
+        say "[$(( index + 1 ))/$count] $title"
+        if (( ! force )) && [[ -e $chd ]]; then
+            say "Already converted (use --force to convert it again)"
+            skipped=$(( skipped + 1 ))
+            continue
+        fi
+        partial=$(mktemp -u -- "$outdir/.dvd2chd.XXXXXXXX.chd")
+        # In a subshell, so that a failure does not stop the other albums
+        ( convert_album ) && status=0 || status=$?
+        rm -f -- "$partial" "$tmp"/image.*
+        partial=
+        (( status < 128 )) || exit "$status"
+        if (( status )); then
+            warn "$title was not converted"
+            failed=$(( failed + 1 ))
+        else
+            made=$(( made + 1 ))
+        fi
+    done 3<"$list"
+    if (( dry_run )); then
+        say "$(( count - failed )) CHDs would be made"
+    else
+        say "Finished: $made made, $skipped already there, $failed failed"
+    fi
+    (( ! failed ))
+}
+
+convert_album() {
+    local args=(-i "$tmp/image.cue" -o "$partial") found
+    check_space "$workbase" $(( length * 2352 + 50000000 ))
+    check_tmpfs "$workbase" $(( length * 2352 ))
+    "$helper" album "$plan" "$index" "$tmp/image.cue" || exit
+    check_space "$outdir" "$(stat -c %s -- "$tmp/image.bin")"
+    check_tmpfs "$outdir" "$(stat -c %s -- "$tmp/image.bin")"
+    [[ -n $hunksize ]] && args+=(-hs "$hunksize")
+    [[ -n $compression ]] && args+=(-c "$compression")
+    run_chdman createcd "${args[@]}" >"$tmp/image.log" 2>&1 &&
+        run_chdman verify -i "$partial" >>"$tmp/image.log" 2>&1 || {
+        tr '\r' '\n' <"$tmp/image.log" | tail -n 5 >&2
+        die "chdman failed"
+    }
+    found=$(show_tracks "$partial" | wc -l)
+    (( found == tracks )) || die "the CHD has $found tracks instead of $tracks"
+    if (( keep_iso )); then
+        chdman extractcd -f -i "$partial" -o "$outdir/$title.cue" \
+            -ob "$outdir/$title.bin" >/dev/null || die "cannot write the CD image"
+    fi
+    mv -f -- "$partial" "$chd" || die "cannot write $chd"
+    say "CHD: $chd"
+}
+
+opts=$(getopt -n "$PROG" -o i:o:w:n:ke:dFs:c:fhV \
+    -l input:,output:,workdir:,name:,keep-iso,errors:,dry-run,fast,hunk-size:,compression:,force,help,version \
     -- "$@") || bad_usage "invalid arguments"
 eval set -- "$opts"
 while :; do
@@ -193,6 +270,7 @@ while :; do
         -n|--name)        name=$2; shift 2 ;;
         -k|--keep-iso)    keep_iso=1; shift ;;
         -e|--errors)      errors=$2; shift 2 ;;
+        -d|--dry-run)     dry_run=1; shift ;;
         -F|--fast)        fast=1; shift ;;
         -s|--hunk-size)   hunksize=$2; shift 2 ;;
         -c|--compression) compression=$2; shift 2 ;;
@@ -224,8 +302,13 @@ done
 input=$(realpath -- "$input")
 if [[ -d $input ]]; then
     kind=dir
-    [[ -d $input/VIDEO_TS ]] ||
-        die "$input has no VIDEO_TS directory inside it"
+    if [[ ! -d $input/VIDEO_TS ]]; then
+        kind=music
+        for cmd in ffmpeg ffprobe; do
+            command -v "$cmd" >/dev/null ||
+                die "required command for music files not found: $cmd"
+        done
+    fi
 elif [[ -b $input ]]; then
     kind=device
     case $("$helper" type "$input") in
@@ -252,6 +335,8 @@ elif [[ -f $input ]]; then
                 "(if it is a DVD image, rename it to .iso)"
             input=$cue
             ;;
+        *.mp3|*.flac|*.wav|*.m4a|*.ogg|*.opus|*.wma)
+            die "for music files, give the directory that they are in" ;;
         *)     kind=iso ;;
     esac
 else
@@ -261,8 +346,11 @@ fi
 (( ! fast )) || [[ $kind == audiocd ]] ||
     warn "--fast only affects audio CDs in a drive"
 
+(( ! dry_run )) || [[ $kind == music ]] ||
+    bad_usage "--dry-run only works with a directory of music files"
+
 case $kind in
-    audiocd|cue|toc) is_cd=1 unit=2448 ;;
+    music|audiocd|cue|toc) is_cd=1 unit=2448 ;;
     *)          is_cd=0 unit=2048 ;;
 esac
 [[ -z $hunksize ]] || (( hunksize % unit == 0 )) ||
@@ -275,6 +363,13 @@ mkdir -p -- "$workbase" || die "cannot create $workbase"
 workbase=$(realpath -- "$workbase")
 [[ -w $outdir ]] || die "cannot write to $outdir"
 [[ -w $workbase ]] || die "cannot write to $workbase"
+
+if [[ $kind == music ]]; then
+    tmp=$(mktemp -d -- "$workbase/.dvd2chd.XXXXXXXX") ||
+        die "cannot create a temporary directory in $workbase"
+    convert_music
+    exit
+fi
 
 case $kind in
     audiocd)
