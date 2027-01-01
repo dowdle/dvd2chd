@@ -24,7 +24,6 @@ This is beta software. So far it has been tested with:
 - a synthetic CSS-encrypted disc image with two title keys: the decrypted copy
   was identical to the unencrypted original
 - synthetic audio CD images: the audio and track positions were preserved
-
 - real albums in FLAC, WAV, Ogg and MP3 format: the audio in the CHDs matches the
   files, and the CHD of the FLAC album plays on the MiSTer Nuon core
 
@@ -41,7 +40,14 @@ sudo dnf install https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-releas
 sudo dnf install rpmfusion-free-release-tainted
 ```
 
-Then build and install the package:
+Then download the `noarch.rpm` file from the
+[releases page](https://github.com/dowdle/dvd2chd/releases) and install it:
+
+```bash
+sudo dnf install ./dvd2chd-*.noarch.rpm
+```
+
+Or build the package yourself:
 
 ```bash
 sudo dnf install rpm-build
